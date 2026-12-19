@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nap Lab | Cognitive Study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#182b40;font:16px system-ui,sans-serif}main{max-width:760px;margin:auto;padding:24px 16px}header{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px}header b{font-size:23px;letter-spacing:-1px}small,.muted{color:#53677c}section{background:white;border:1px solid #dce5ed;border-radius:20px;padding:28px;box-shadow:0 8px 30px #18334b09}h1{font-size:30px;letter-spacing:-1px;margin:0 0 12px}p{line-height:1.55}button,input{font:inherit;border-radius:10px;padding:12px 18px}button{border:0;background:#166b72;color:white;font-weight:650;cursor:pointer}button:disabled{opacity:.45;cursor:default}button.secondary{background:#e6eef3;color:#253c50}input{border:1px solid #b5c5d2;width:100%;margin:8px 0 16px}label{font-weight:600}.steps{display:flex;gap:5px;margin:0 0 18px}.steps span{flex:1;height:5px;background:#dce5ed;border-radius:6px}.steps .on{background:#16858a}.center{text-align:center}.big{font-size:clamp(48px,12vw,90px);font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-3px;margin:20px 0}.actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}.pad{width:100%;min-height:210px;display:grid;place-items:center;font-size:26px;touch-action:manipulation;background:#344c65;border-radius:15px;color:white;user-select:none}.pad.go{background:#16804a}.pad.wait{background:#a23c43}.pad.neutral{background:#344c65}.choices{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:18px}.choices button{min-height:65px}.stim{font-size:80px;font-weight:800;text-align:center;margin:25px}.scores{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.score{background:#eff5f6;padding:16px;border-radius:12px}.score b{display:block;font-size:25px;margin-top:6px}.note{font-size:13px;color:#53677c}footer{margin-top:16px;font-size:13px;color:#53677c}
+.banner{background:#fdf1d8;border:1px solid #e6c36b;color:#5c4308;border-radius:12px;padding:12px 14px;margin:0 0 18px;font-size:14px}
+.status{min-height:1.55em;margin:14px 0 0;font-size:14px;color:#53677c}.status.bad{color:#a23c43;font-weight:600}.status.good{color:#16804a;font-weight:600}
+@media(max-width:520px){section{padding:20px}.scores{grid-template-columns:1fr}}
+</style>
+<main>
+  <header><b>◈ Nap Lab</b><small>RESEARCH PROTOCOL · v1.1</small></header>
+  <div class="steps" id="steps"></div>
+  <section id="screen"></section>
+  <footer>Objective cognitive measures • No subjective surveys • Results are sent to the study administrator</footer>
+</main>
+<script>
+'use strict';
+
+/* ───────────────────────── Study server ─────────────────────────
+   Paste the Web app URL from your Apps Script deployment between the
+   quotes (it ends in /exec). Leave it empty to try the page offline:
+   sessions then stay on the device until a URL is set.               */
+const ENDPOINT = 'https://script.google.com/macros/s/AKfycbx4zlgAbzijTK-P0B3a4ECfjldpkk0kr_3d9v8ke6vYiwI0aQb5EA4HlBz3Mg2wbwSq/exec';
+
+const S = document.querySelector('#screen'), P = document.querySelector('#steps');
+let id = '', duration = 0, sessionNo = 0, total = 12, phase = 0, started = '', deadline = 0,
+    waitHandle = null, timeout = null, audio = null, wakeLock = null, results = {},
+    hidden = false, interruption = false, flushing = null;
+const lengths = [0, 5, 15, 30];
+
+/* ───────────────────────── Local storage ─────────────────────────
+   pending:     finished sessions not yet confirmed by the server.
+   assignments: only used when ENDPOINT is empty (offline trial).     */
+function load(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d } catch { return d } }
+let pending = load('naplab-pending-v2', []);
+let assignments = load('naplab-assignments-v1', {});
+function save() {
+  try {
+    localStorage.setItem('naplab-pending-v2', JSON.stringify(pending));
+    localStorage.setItem('naplab-assignments-v1', JSON.stringify(assignments));
+    return true;
+  } catch { return false }
+}
+
+/* ───────────────────────── Server calls ───────────────────────── */
+async function api(payload) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 20000);
+  try {
+    // text/plain keeps this a "simple" request, which Apps Script accepts cross-origin.
+    const r = await fetch(ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload),
+      signal: ctl.signal
+    });
+    const j = await r.json();
+    if (!j.ok) throw new Error(j.error || 'Server error');
+    return j;
+  } finally { clearTimeout(t) }
+}
+
+/* Upload every waiting session, oldest first. Resolves true when none are left.
+   The server ignores a session it already has, so retrying is always safe. */
+function flush() {
+  if (!ENDPOINT) return Promise.resolve(true);
+  if (flushing) return flushing;
+  const p = (async () => {
+    try {
+      while (pending.length) {
+        await api({ action: 'submit', row: pending[0] });
+        pending.shift();
+        save();
+      }
+      return true;
+    } catch { return false }
+  })();
+  flushing = p;
+  p.finally(() => { if (flushing === p) flushing = null });
+  return p;
+}
+
+/* Which condition comes next for this participant: {session, napMinutes, total, done}. */
+async function getAssignment(pid) {
+  if (ENDPOINT) return api({ action: 'assign', participant: pid });
+  let a = Object.hasOwn(assignments, pid) ? assignments[pid] : null;
+  if (!a) {
+    a = { queue: shuffle(lengths.flatMap(x => [x, x, x])), index: 0 };
+    Object.defineProperty(assignments, pid, { value: a, writable: true, enumerable: true, configurable: true });
+    save();
+  }
+  const done = a.index >= a.queue.length;
+  return { done, total: a.queue.length, session: a.index + 1, napMinutes: done ? null : a.queue[a.index] };
+}
+
+/* ───────────────────────── Utilities ───────────────────────── */
+function rand(n) { return Math.floor(Math.random() * n) }
+function shuffle(a) { for (let i = a.length - 1; i > 0; i--) { let j = rand(i + 1); [a[i], a[j]] = [a[j], a[i]] } return a }
+function uid() {
+  try { return crypto.randomUUID() } catch {
+    return Date.now().toString(36) + '-' + Array.from({ length: 4 }, () => Math.random().toString(36).slice(2, 8)).join('');
+  }
+}
+function show(n, html) {
+  phase = n;
+  P.innerHTML = Array.from({ length: 7 }, (_, i) => `<span class="${i < n ? 'on' : ''}"></span>`).join('');
+  S.innerHTML = html;
+}
+function btn(id, fn) { document.getElementById(id).onclick = fn }
+function esc(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])) }
+function status(text, kind) {
+  const el = document.getElementById('status');
+  if (el) { el.textContent = text; el.className = 'status' + (kind ? ' ' + kind : '') }
+}
+function unlock() { try { audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume() } catch { } }
+function alarm() {
+  try {
+    for (let i = 0; i < 4; i++) {
+      let o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime + i * .45;
+      o.frequency.value = 660; g.gain.setValueAtTime(.12, t); g.gain.exponentialRampToValueAtTime(.001, t + .28);
+      o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + .3);
+    }
+  } catch { }
+}
+async function lock() { try { wakeLock = await navigator.wakeLock.request('screen') } catch { } }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (phase >= 2 && phase <= 6) interruption = true; if (phase === 1) hidden = true }
+  else if (phase >= 1 && phase <= 6) lock();
+});
+window.addEventListener('online', () => { if (pending.length) flush() });
+
+/* ───────────────────────── Session setup ───────────────────────── */
+function home() {
+  clearInterval(waitHandle); clearTimeout(timeout);
+  show(0, `${ENDPOINT ? '' : '<p class="banner"><b>Setup needed.</b> This page is not connected to the study server yet, so results stay on this device. Add the server address to <code>ENDPOINT</code> in this file.</p>'}
+    <small>SESSION SETUP</small><h1>Nap optimization study</h1>
+    <p>Complete one assigned nap or no-nap condition, a 10-minute waiting period, and three cognitive tests. Your scores are sent to the study administrator when you finish.</p>
+    <label for="pid">Participant ID</label>
+    <input id="pid" maxlength="40" placeholder="e.g. P012" autocomplete="off" value="${esc(id)}">
+    <p class="muted">Use the same ID and device for every session. Keep sound, lighting, temperature and time of day consistent. Keep this page open, screen awake and audio enabled.</p>
+    <button id="assign">Randomize nap duration</button>
+    <p class="status" id="status" role="status"></p>`);
+  btn('assign', assign);
+  if (ENDPOINT && pending.length) {
+    status('Uploading a session saved earlier on this device…');
+    flush().then(ok => { if (phase === 0 && document.getElementById('pid')) status(ok ? 'Earlier session uploaded.' : 'A finished session is still waiting to upload. It will be sent when you are back online.', ok ? 'good' : 'bad') });
+  }
+}
+
+async function assign() {
+  id = document.getElementById('pid').value.trim();
+  if (!/^[A-Za-z0-9_-]{1,40}$/.test(id)) { status('Enter a participant ID using letters, numbers, hyphens or underscores.', 'bad'); return }
+  unlock();
+  const b = document.getElementById('assign');
+  b.disabled = true;
+  status(ENDPOINT ? 'Contacting the study server…' : '');
+  let a;
+  try {
+    // A session still waiting on this device must reach the server first,
+    // otherwise the server would hand out the same condition again.
+    if (!(await flush())) throw new Error('pending');
+    a = await getAssignment(id);
+  } catch {
+    if (!document.getElementById('assign')) return;
+    b.disabled = false;
+    status('Could not reach the study server. Check your internet connection and try again.', 'bad');
+    return;
+  }
+  if (a.done) { b.disabled = false; status(`All ${a.total} assigned sessions are complete for this ID.`, 'good'); return }
+  duration = a.napMinutes; sessionNo = a.session; total = a.total;
+  results = {}; hidden = false; interruption = false;
+  show(0, `<small>SESSION ${sessionNo} OF ${total}</small><div class="center"><h1>Assigned condition</h1><div class="big">${duration} min</div>
+    <p>${duration ? 'Lie down, close your eyes and attempt to nap until the alarm.' : 'Do not nap. Begin the standardized waiting period immediately.'}</p>
+    <button id="start">${duration ? 'Start nap timer' : 'Start no-nap condition'}</button></div>
+    <p class="note">Assignment is fixed until this session is completed.</p>`);
+  btn('start', () => {
+    unlock(); lock(); started = new Date().toISOString();
+    if (duration) countdown(duration * 60, 1, 'Nap period', () => { alarm(); recovery() }); else recovery();
+  });
+}
+
+/* ───────────────────────── Timers ───────────────────────── */
+function countdown(seconds, n, title, done) {
+  deadline = Date.now() + seconds * 1000;
+  show(n, `<div class="center"><small>${n === 1 ? 'NAP CONDITION' : 'STANDARDIZED RECOVERY'}</small><h1>${title}</h1><div class="big" id="clock" role="timer"></div>
+    <p>${n === 1 ? 'Rest until the alarm sounds.' : 'Remain awake and seated. Do not use your phone, study or practice the tests.'}</p></div>
+    <button class="secondary" id="abort">Abort session</button>`);
+  btn('abort', () => {
+    if (confirm('Abort this session? No score will be saved. Your assigned condition will stay the same.')) { wakeLock?.release(); home() }
+  });
+  function tick() {
+    let left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    document.getElementById('clock').textContent = `${String(Math.floor(left / 60)).padStart(2, '0')}:${String(left % 60).padStart(2, '0')}`;
+    if (left === 0) { clearInterval(waitHandle); done() }
+  }
+  waitHandle = setInterval(tick, 200); tick();
+}
+function recovery() {
+  countdown(600, 2, 'Wait before testing', () => { alarm(); results.recoveryEnded = new Date().toISOString(); concentrationIntro() });
+}
+
+/* ───────────────────────── Test 1: concentration ───────────────────────── */
+function concentrationIntro() {
+  show(3, `<small>TEST 1 OF 3</small><h1>Concentration</h1><p>For each word, select the color of its ink, not the word itself. Complete 20 trials. Each trial has a 3-second response limit. Missed responses count as incorrect.</p><button id="go">Begin concentration test</button>`);
+  btn('go', () => { results.testStarted = new Date().toISOString(); concentration(0, 0, []) });
+}
+const colors = [['RED', '#c52e39'], ['BLUE', '#245abd'], ['GREEN', '#167447'], ['PURPLE', '#823ca4']];
+function concentration(i, correct, times) {
+  if (i === 20) {
+    results.concentrationCorrect = correct; results.concentrationPct = correct * 5;
+    results.concentrationMeanMs = times.length ? Math.round(times.reduce((a, b) => a + b, 0) / times.length) : null;
+    reactionIntro(); return;
+  }
+  let ink = rand(4), word = rand(4);
+  show(3, `<small>CONCENTRATION · ${i + 1}/20</small><div class="stim" style="color:${colors[ink][1]}">${colors[word][0]}</div><div class="choices">${colors.map((c, j) => `<button id="c${j}">${c[0]}</button>`).join('')}</div>`);
+  let t = performance.now(), done = false;
+  function answer(j) {
+    if (done) return; done = true; clearTimeout(timeout);
+    let rt = performance.now() - t;
+    if (j === ink && rt <= 3000) { correct++; times.push(rt) }
+    concentration(i + 1, correct, times);
+  }
+  colors.forEach((_, j) => btn('c' + j, () => answer(j)));
+  timeout = setTimeout(() => answer(-1), 3000);
+}
+
+/* ───────────────────────── Test 2: reaction time ───────────────────────── */
+function reactionIntro() {
+  show(4, `<small>TEST 2 OF 3</small><h1>Reaction time</h1><p>Tap the panel as soon as it turns green. Do not tap while it is red. Complete five valid trials. Early taps and missed responses are recorded and repeated.</p><button id="go">Begin reaction test</button>`);
+  btn('go', () => reaction([], 0, 0));
+}
+function reaction(times, early, missed) {
+  if (times.length === 5) {
+    results.reactionTrialsMs = times.map(Math.round); results.reactionMeanMs = Math.round(times.reduce((a, b) => a + b, 0) / 5);
+    results.earlyTaps = early; results.missedReaction = missed; memoryIntro(); return;
+  }
+  show(4, `<small>REACTION TIME · ${times.length + 1}/5</small><p>Wait for green.</p><button class="pad wait" id="pad">Wait…</button>`);
+  let pad = document.getElementById('pad'), state = 'wait', t = 0;
+  function next(message) {
+    clearTimeout(timeout); state = 'done'; pad.className = 'pad neutral'; pad.textContent = message; pad.disabled = true;
+    timeout = setTimeout(() => reaction(times, early, missed), 900);
+  }
+  pad.onpointerdown = e => {
+    e.preventDefault();
+    if (state === 'wait') { early++; next('Too early') }
+    else if (state === 'go') { times.push(performance.now() - t); next(Math.round(times.at(-1)) + ' ms') }
+  };
+  timeout = setTimeout(() => {
+    state = 'go'; pad.className = 'pad go'; pad.textContent = 'TAP NOW'; t = performance.now();
+    timeout = setTimeout(() => { missed++; next('Missed response') }, 3000);
+  }, 1500 + rand(3501));
+}
+
+/* ───────────────────────── Test 3: memory ───────────────────────── */
+function memoryIntro() {
+  show(5, `<small>TEST 3 OF 3</small><h1>Memory</h1><p>Memorize a sequence of digits shown for 4 seconds. Enter the digits in the same order after they disappear. You will complete six rounds: two each of 4, 6 and 8 digits. Each response has a 20-second limit.</p><button id="go">Begin memory test</button>`);
+  btn('go', () => memory(0, 0, 0, []));
+}
+function memory(i, correct, sum, digits) {
+  if (i === 6) { results.memoryExact = correct; results.memoryDigitsCorrect = sum; results.memoryRounds = digits; finish(); return }
+  let len = [4, 4, 6, 6, 8, 8][i], seq = Array.from({ length: len }, () => rand(10)).join('');
+  show(5, `<small>MEMORY · ${i + 1}/6</small><p>Memorize this sequence.</p><div class="big center" style="font-size:clamp(34px,8vw,70px)">${seq}</div>`);
+  timeout = setTimeout(() => {
+    show(5, `<small>MEMORY · ${i + 1}/6</small><h1>Enter the sequence</h1><form id="recall"><input id="answer" inputmode="numeric" pattern="[0-9]*" maxlength="${len}" autocomplete="off" placeholder="Enter ${len} digits" aria-label="Recall digits"><button>Submit</button></form>`);
+    let done = false;
+    function score() {
+      if (done) return; done = true; clearTimeout(timeout);
+      let a = document.getElementById('answer').value.trim(), n = [...seq].filter((x, j) => x === a[j]).length;
+      digits.push({ length: len, correct: n, exact: a === seq });
+      memory(i + 1, correct + Number(a === seq), sum + n, digits);
+    }
+    document.getElementById('recall').onsubmit = e => { e.preventDefault(); score() };
+    document.getElementById('answer').focus();
+    timeout = setTimeout(score, 20000);
+  }, 4000);
+}
+
+/* ───────────────────────── Finish and upload ───────────────────────── */
+function finish() {
+  let row = {
+    uid: uid(), participant: id, session: sessionNo, napMinutes: duration, started,
+    completed: new Date().toISOString(), napTabHidden: hidden, testOrRecoveryInterrupted: interruption, ...results
+  };
+  // Keep a copy on the device until the server confirms it has the session.
+  pending.push(row);
+  if (!ENDPOINT && Object.hasOwn(assignments, id)) assignments[id].index++;
+  let stored = save();
+  wakeLock?.release();
+  show(7, `<small>SESSION COMPLETE</small><h1>Results recorded</h1>
+    <div class="scores"><div class="score">Concentration<b>${row.concentrationPct}%</b>${row.concentrationCorrect}/20 correct</div><div class="score">Reaction time<b>${row.reactionMeanMs} ms</b>Mean of 5 trials</div><div class="score">Memory<b>${row.memoryDigitsCorrect}/36</b>${row.memoryExact}/6 exact sequences</div></div>
+    ${interruption ? '<p>A tab interruption was detected and flagged in the data.</p>' : ''}
+    <p class="status" id="status" role="status"></p>
+    <div class="actions"><button id="retry" hidden>Retry upload</button><button class="secondary" id="home">Return to start</button></div>`);
+  btn('home', home);
+  btn('retry', upload);
+  function upload() {
+    const retry = document.getElementById('retry');
+    retry.hidden = true;
+    if (!ENDPOINT) { status('Not connected to the study server. This session is saved on this device only.', 'bad'); return }
+    status('Sending results to the study administrator…');
+    flush().then(ok => {
+      if (phase !== 7) return;
+      if (ok) status('Results sent to the study administrator. You can close this page.', 'good');
+      else {
+        status(stored
+          ? 'Upload failed. Your results are saved on this device and will be sent the next time you open this page online.'
+          : 'Upload failed and this browser cannot store results. Keep this page open and retry once you are online.', 'bad');
+        retry.hidden = false;
+      }
+    });
+  }
+  upload();
+}
+
+home();
+</script>
+</html>
